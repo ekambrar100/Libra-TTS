@@ -1,12 +1,13 @@
 """Text front end: what the model reads for each language.
 
 Libra reads ordinary written text (numbers, dates, units and symbols included), so most languages pass through as
-written. Three steps cover what written text alone gets wrong:
+written. A few steps cover what written text alone gets wrong:
 
   en  names, brands and loanwords from a curated lexicon, and abbreviations said letter by letter, become /IPA/
       hints the model was trained to read: "Porsche" -> /pˈɔɹʃə/, "NIH" -> /ˌɛnˌaɪˈeɪtʃ/
   ja  kanji and numbers become their hiragana reading (pyopenjtalk): a kanji's reading depends on the word
   zh  rare multi-character tokens are read character by character
+  ar  a fully vowelled sentence is read without its vowel marks; numbers are read from words
 
 Long text is split at sentence ends into utterances of at most ``MAX_SECONDS`` of speech. With language "auto" each
 sentence is read in the language of its script (``language_runs``), so one text can mix languages.
@@ -229,6 +230,97 @@ class ChineseSplit:
         return a[:3] + out + a[-5:]
 
 
+# ------------------------------------------------------------------------------------------------ Arabic
+# Fully vowelled text (tashkeel on most letters, as in religious text, poetry and school books) is almost absent from
+# the training text, and the model reads it badly; ordinary text with an occasional mark (tanween, shadda) it reads
+# well. So only a heavily vowelled sentence loses its marks. Numbers are read from words, not digits.
+AR_LETTER = re.compile(r"[\u0621-\u064a\u066e-\u06d3]")
+AR_MARK = re.compile(r"[\u0610-\u061a\u064b-\u0652\u0656-\u065f\u0670\u06d6-\u06dc\u06df-\u06e8\u06ea-\u06ed]")  # vowel and Quranic marks
+AR_HEAVY = 0.3  # marks per letter above which a sentence counts as vowelled
+AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬٪", "01234567890123456789.,%")
+AR_ONES = ["صفر", "واحد", "اثنين", "ثلاثة", "أربعة", "خمسة", "ستة", "سبعة", "ثمانية", "تسعة"]
+AR_TENS = ["", "عشرة", "عشرين", "ثلاثين", "أربعين", "خمسين", "ستين", "سبعين", "ثمانين", "تسعين"]
+AR_HUNDREDS = ["", "مئة", "مئتين", "ثلاثمئة", "أربعمئة", "خمسمئة", "ستمئة", "سبعمئة", "ثمانمئة", "تسعمئة"]
+AR_SCALES = [(10 ** 9, "مليار", "مليارين", "مليارات", "مليارًا"), (10 ** 6, "مليون", "مليونين", "ملايين", "مليونًا"),
+             (1000, "ألف", "ألفين", "آلاف", "ألفًا")]
+AR_PHONE = re.compile(r"(?<![\w.,])(?:\+\d[\d\- ]{5,}\d|0\d{6,}|\d{2,4}(?:-\d{2,4}){2,})(?![\w])")
+AR_TIME = re.compile(r"(?<![\w:])([01]?\d|2[0-3]):([0-5]\d)(?![\w:])")
+AR_NUMBER = re.compile(r"(?<![A-Za-z\d.,])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:\s?(%))?(?![A-Za-z\d])")
+
+
+def _ar_below_1000(n: int) -> List[str]:
+    h, r = divmod(n, 100)
+    words = [AR_HUNDREDS[h]] if h else []
+    if r == 11:
+        words.append("أحد عشر")
+    elif r == 12:
+        words.append("اثني عشر")
+    elif 13 <= r <= 19:
+        words.append(AR_ONES[r - 10] + " عشر")
+    elif r:
+        t, u = divmod(r, 10)
+        words += [AR_ONES[u]] * bool(u) + [AR_TENS[t]] * bool(t)
+    return words
+
+
+def arabic_number(n: int) -> str:
+    """A whole number in words, in the form used in speech (اثنين, عشرين, ألفين): 2010 -> ألفين وعشرة."""
+    if n == 0:
+        return AR_ONES[0]
+    words = []
+    for size, one, two, few, many in AR_SCALES:
+        m, n = divmod(n, size)
+        if m == 1:
+            words.append(one)
+        elif m == 2:
+            words.append(two)
+        elif m:
+            noun = few if 3 <= m % 100 <= 10 else many if m % 100 > 10 else one
+            words.append(" و".join(_ar_below_1000(m)) + " " + noun)
+    words += _ar_below_1000(n)
+    return " و".join(words)
+
+
+def arabic_numbers(text: str) -> str:
+    """Digits (Western or Arabic-Indic) in words: phone numbers digit by digit, times, decimals, percentages."""
+    text = text.translate(AR_DIGITS)
+
+    def phone(m):
+        d = re.sub(r"\D", "", m.group(0))
+        if len(d) < 9 and m.group(0)[0] not in "+0":  # 2010-03-15 is a date, not a phone number
+            return m.group(0)
+        return " ".join(AR_ONES[int(x)] for x in d)
+
+    def time(m):
+        h, mi = int(m.group(1)), int(m.group(2))
+        tail = "" if mi == 0 else " والربع" if mi == 15 else " والنصف" if mi == 30 else f" و{arabic_number(mi)} دقيقة"
+        return arabic_number(h) + tail
+
+    def number(m):
+        whole = m.group(1).replace(",", "")
+        if len(whole) > 12:
+            return " ".join(AR_ONES[int(d)] for d in whole)
+        out = arabic_number(int(whole))
+        if m.group(2):
+            frac = m.group(2)
+            out += " فاصلة " + (" ".join(AR_ONES[int(d)] for d in frac) if len(frac) > 3 or frac.startswith("0")
+                                else arabic_number(int(frac)))
+        return out + (" بالمئة" if m.group(3) else "")
+
+    return AR_NUMBER.sub(number, AR_TIME.sub(time, AR_PHONE.sub(phone, text)))
+
+
+def arabic(text: str) -> str:
+    """Arabic as the model reads it: a heavily vowelled sentence without its marks, numbers in words."""
+    def sentence(m):
+        s = m.group(0)
+        if len(AR_MARK.findall(s)) > AR_HEAVY * max(1, len(AR_LETTER.findall(s))):
+            s = unicodedata.normalize("NFC", s).replace("\u0671", "\u0627")  # alef wasla
+            s = AR_MARK.sub("", s).replace("\u0640", "")  # and tatweel
+        return s
+    return arabic_numbers(SENT.sub(sentence, text))
+
+
 # ------------------------------------------------------------------------------------------------ languages, splitting
 SCRIPTS = [("ja", re.compile(r"[぀-ヿ]")), ("ko", re.compile(r"[가-힯ᄀ-ᇿ]")), ("zh", HAN),
            ("hi", re.compile(r"[ऀ-ॣ०-ॿ]")), ("pa", re.compile(r"[਀-੿]")), ("bn", re.compile(r"[ঀ-৿]")),
@@ -310,7 +402,7 @@ def _pieces(s: str, budget: int) -> List[str]:
     """A sentence longer than the budget, cut at clause punctuation, else between words."""
     if len(s) <= budget:
         return [s]
-    parts = [p for p in re.split(r"(?<=[,;:，、；：])\s*", s) if p]
+    parts = [p for p in re.split(r"(?<=[，、；：])\s*|(?<=[,;:])(?!\d)\s*", s) if p]  # not in 5:13, 1,000
     if len(parts) == 1:
         words = s.split(" ") if " " in s else list(s)
         joiner = " " if " " in s else ""
@@ -368,6 +460,8 @@ class FrontEnd:
             warnings.warn(f"tags the model was not trained on: {' '.join(sorted(unknown))} (known: "
                           f"{' '.join(self.cfg.tags)})", stacklevel=3)
         text = re.sub(r"(<[^<>]{1,40}>)(?=\S)", r"\1 ", text)  # a tag is a word of its own, as in training
+        if lang == "ar":
+            text = arabic(text)
         out = []
         for u in split_utterances(" ".join(text.split()) if lang not in ("ja", "zh") else text.strip(), cps):
             out.append(self.en.apply(u) if lang == "en" else self.kana(u) if lang == "ja" else u)
