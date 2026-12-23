@@ -33,6 +33,72 @@ def end_run_on(audio: np.ndarray, estimated_frames: float, sample_rate: int = 24
     return audio
 
 
+def _moving_rms(x: np.ndarray, win: int) -> np.ndarray:
+    x64 = np.asarray(x, dtype=np.float64)
+    n = len(x64)
+    if win <= 1 or n == 0:
+        return np.abs(x64)
+    left = (win - 1) // 2
+    right = win - 1 - left
+    cs = np.zeros(n + win, dtype=np.float64)
+    np.cumsum(x64 * x64, out=cs[left + 1:left + 1 + n])
+    if right > 0:
+        cs[left + 1 + n:] = cs[left + n]
+    return np.sqrt(np.maximum((cs[win:] - cs[:-win]) / float(win), 0.0))
+
+
+def _cosine_fade(n: int) -> np.ndarray:
+    if n <= 1:
+        return np.zeros(n, dtype=np.float64)
+    return 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n, dtype=np.float64)))
+
+
+def trim_end_blip(audio: np.ndarray, sr: int = 24000, win_s: float = 0.010, rms_thr: float = 0.01,
+                  max_blip_s: float = 0.12, min_silence_s: float = 0.15, end_margin_s: float = 0.020,
+                  fade_s: float = 0.015) -> np.ndarray:
+    """Remove a stray end-of-clip blip (<= ``max_blip_s`` following >= ``min_silence_s`` of silence and running
+    to within ``end_margin_s`` of the end), replacing everything after the silence with a short raised-cosine fade.
+    Speech before the silence stays bit-identical; clips without a blip are returned bit-identical."""
+    arr = np.asarray(audio)
+    if arr.size == 0:
+        return arr
+    mono = arr if arr.ndim == 1 else arr.mean(axis=1)
+    n = len(mono)
+    win = max(1, int(round(win_s * sr)))
+    if n < win:
+        return arr
+    e = _moving_rms(mono, win)
+    on = e > rms_thr
+    z = np.flatnonzero(on)
+    if len(z) == 0 or (n - int(z[-1])) > int(round(end_margin_s * sr)):
+        return arr
+    last_on = int(z[-1])
+    off = np.flatnonzero(~on[:last_on])
+    if len(off) == 0:
+        return arr
+    st = int(off[-1]) + 1
+    if (last_on - st) / float(sr) > max_blip_s:
+        return arr
+    prev = np.flatnonzero(on[:st])
+    if len(prev) == 0:
+        return arr
+    prev_end = int(prev[-1])
+    if (st - prev_end) / float(sr) < min_silence_s:
+        return arr
+    fade_n = max(1, int(round(fade_s * sr)))
+    cut_end = max(prev_end + 1, st - win)
+    fade_start = max(prev_end + 1, cut_end - fade_n)
+    out = arr[:cut_end].copy()
+    n_fade = cut_end - fade_start
+    if n_fade > 0:
+        ramp = _cosine_fade(n_fade)
+        if out.ndim == 1:
+            out[fade_start:] = (out[fade_start:].astype(np.float64) * ramp).astype(arr.dtype)
+        else:
+            out[fade_start:] = (out[fade_start:].astype(np.float64) * ramp[:, None]).astype(arr.dtype)
+    return out
+
+
 def _default_backend() -> str:
     if sys.platform == "darwin" and platform.machine() == "arm64":
         try:
@@ -121,7 +187,7 @@ class LibraTTS:
         pause = np.zeros(int(gap * self.sample_rate), np.float32)
         parts: List[np.ndarray] = []
         for c, e in zip(codes, est):
-            parts += [end_run_on(self.backend.decode(c), e, self.sample_rate, self.cfg.frame_rate), pause]
+            parts += [trim_end_blip(end_run_on(self.backend.decode(c), e, self.sample_rate, self.cfg.frame_rate), self.sample_rate), pause]
         return np.concatenate(parts[:-1])
 
     def save(self, path: str, audio: np.ndarray):
